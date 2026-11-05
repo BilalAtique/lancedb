@@ -1,0 +1,166 @@
+name: Verify Node select Expr
+
+on:
+  push:
+    branches:
+      - verify/node-select-expr
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+        working-directory: nodejs
+    env:
+      CC: gcc-12
+      CXX: g++-12
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_CI_DEBUG: "0"
+      RUST_BACKTRACE: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          lfs: true
+      - name: Free disk space
+        working-directory: .
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+          mkdir -p logs
+      - name: Make swap
+        working-directory: .
+        run: |
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile
+          sudo fallocate -l 16G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11.1.1
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: 'pnpm'
+          cache-dependency-path: nodejs/pnpm-lock.yaml
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: rustfmt, clippy
+          cache: false
+      - name: Install dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y protobuf-compiler libssl-dev
+      - name: Format Rust
+        run: cargo fmt --all -- --check 2>&1 | tee ../logs/cargo-fmt.log
+      - name: Lint Rust (Node crate)
+        run: cargo clippy --profile ci -p lancedb-nodejs --all-features -- -D warnings 2>&1 | tee ../logs/clippy.log
+      - name: Lint Typescript
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm lint-ci 2>&1 | tee ../logs/biome.log
+      - name: Build
+        run: |
+          pnpm build:debug --profile ci 2>&1 | tail -50
+          pnpm tsc 2>&1 | tee ../logs/tsc.log
+      - name: Regenerate docs
+        id: docs
+        run: |
+          pnpm run docs 2>&1 | tee ../logs/docs.log
+          git add -A -- ../docs/src/js
+          git status --porcelain -- ../ ':(exclude)Cargo.lock' | tee ../logs/docs-status.log
+          git diff --cached --stat -- ../docs/src/js | tee -a ../logs/docs-status.log
+          git diff --cached -- ../docs/src/js > ../logs/docs.patch
+          if [ -s ../logs/docs.patch ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "DOCS NEED UPDATING"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "DOCS ARE UP TO DATE"
+          fi
+          git reset -q
+      - name: New tests pass with the change
+        env:
+          NODE_OPTIONS: "--experimental-vm-modules"
+        run: node_modules/.bin/jest --verbose __test__/expr.test.ts -t "select" 2>&1 | tee ../logs/new-tests-with-change.log
+      - name: Setup localstack
+        working-directory: .
+        run: docker compose up --detach --wait
+      - name: Whole Node test suite
+        env:
+          S3_TEST: "1"
+          NODE_OPTIONS: "--experimental-vm-modules"
+        run: node_modules/.bin/jest --verbose 2>&1 | tee ../logs/full-suite.log
+      - name: Blob tests fail when an Expr is matched by its SQL instead of its column name
+        env:
+          NODE_OPTIONS: "--experimental-vm-modules"
+        run: |
+          grep -c 'value.inner.columnName() ?? sql' lancedb/query.ts
+          sed -i 's/value.inner.columnName() ?? sql/sql/' lancedb/query.ts
+          git diff -- lancedb/query.ts | tee ../logs/mutation.diff
+          if node_modules/.bin/jest --verbose __test__/expr.test.ts -t "select with blobMode bytes" > ../logs/mutation.log 2>&1; then
+            cat ../logs/mutation.log
+            echo "UNEXPECTED PASS: the blob tests do not need columnName()"
+            exit 1
+          fi
+          cat ../logs/mutation.log
+          git checkout -- lancedb/query.ts
+      - name: New tests fail with query.ts and expr.rs from origin/main
+        env:
+          NODE_OPTIONS: "--experimental-vm-modules"
+          # lancedb/lancedb main, the base of the feature branch.
+          BASE: 57cd31e1aa9960a4073993dd326305058ca1a53d
+        run: |
+          git checkout "$BASE" -- lancedb/query.ts src/expr.rs
+          git status --short -- . | tee ../logs/main-files.log
+          pnpm build:debug --profile ci 2>&1 | tail -20
+          # Type-checked (ts-jest default): the test file does not compile.
+          if node_modules/.bin/jest --verbose __test__/expr.test.ts -t "select" > ../logs/new-tests-on-main-typed.log 2>&1; then
+            cat ../logs/new-tests-on-main-typed.log
+            echo "UNEXPECTED PASS (type-checked)"
+            exit 1
+          fi
+          cat ../logs/new-tests-on-main-typed.log
+          # Transpile only: the tests run on the old select() and fail at runtime.
+          cat > jest.nodiag.config.js <<'CFG'
+          const base = require("./jest.config.js");
+          const { preset, ...rest } = base;
+          module.exports = {
+            ...rest,
+            transform: { "^.+\\.tsx?$": ["ts-jest", { diagnostics: false }] },
+          };
+          CFG
+          if node_modules/.bin/jest --config jest.nodiag.config.js --verbose __test__/expr.test.ts -t "select" > ../logs/new-tests-on-main-runtime.log 2>&1; then
+            cat ../logs/new-tests-on-main-runtime.log
+            echo "UNEXPECTED PASS (runtime)"
+            exit 1
+          fi
+          cat ../logs/new-tests-on-main-runtime.log
+      - name: Docs are up to date
+        if: steps.docs.outputs.changed == 'true'
+        working-directory: .
+        run: |
+          echo "docs/src/js is out of date; see logs/docs.patch"
+          exit 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verify-logs
+          path: logs/
+      - name: Disk usage
+        if: always()
+        working-directory: .
+        run: |
+          df -h /
+          du -sh target || true
